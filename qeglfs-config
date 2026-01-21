@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+"""
+qeglfs-config - CLI tool to detect DRM/KMS devices and generate kms.config for Qt6 EGLFS
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+
+def eprint(*args, **kwargs):
+    """Print to stderr."""
+    print(*args, file=sys.stderr, **kwargs)
+
+
+@dataclass
+class DrmMode:
+    """Represents a display mode."""
+    name: str
+    hdisplay: int
+    vdisplay: int
+    vrefresh: int
+    is_preferred: bool = False
+    is_current: bool = False
+
+    def __str__(self) -> str:
+        return f"{self.hdisplay}x{self.vdisplay}@{self.vrefresh}"
+
+
+@dataclass
+class DrmConnector:
+    """Represents a DRM connector."""
+    name: str
+    status: str
+    modes: list = field(default_factory=list)
+    mm_width: int = 0
+    mm_height: int = 0
+    edid_available: bool = False
+
+    @property
+    def is_connected(self) -> bool:
+        return self.status == "connected"
+
+    @property
+    def preferred_mode(self) -> Optional[DrmMode]:
+        for mode in self.modes:
+            if mode.is_preferred:
+                return mode
+        return self.modes[0] if self.modes else None
+
+    @property
+    def current_mode(self) -> Optional[DrmMode]:
+        for mode in self.modes:
+            if mode.is_current:
+                return mode
+        return None
+
+
+@dataclass
+class DrmDevice:
+    """Represents a DRM device."""
+    path: str
+    sysfs_path: str
+    driver_name: str = ""
+    vendor: str = ""
+    device_id: str = ""
+    connectors: list = field(default_factory=list)
+
+
+def parse_mode_line(line: str) -> Optional[DrmMode]:
+    """Parse a mode line from sysfs or modetest output."""
+    # Format: "1920x1080" or "1920x1080@60" with possible modifiers
+    # From modetest: "1920x1080 60 148500 1920 2008 2052 2200 1080 1084 1089 1125 flags: phsync, pvsync; type: preferred, driver"
+
+    # Try simple WxH@R format first
+    simple_match = re.match(r'(\d+)x(\d+)(?:@(\d+))?', line.strip())
+    if simple_match:
+        w, h, r = simple_match.groups()
+        return DrmMode(
+            name=f"{w}x{h}",
+            hdisplay=int(w),
+            vdisplay=int(h),
+            vrefresh=int(r) if r else 60,
+        )
+
+    return None
+
+
+def get_driver_name(card_path: Path) -> str:
+    """Get driver name from sysfs."""
+    driver_link = card_path / "device" / "driver"
+    if driver_link.exists():
+        try:
+            return driver_link.resolve().name
+        except OSError:
+            pass
+    return ""
+
+
+def get_device_info(card_path: Path) -> tuple:
+    """Get vendor and device ID from sysfs."""
+    vendor = ""
+    device_id = ""
+
+    device_path = card_path / "device"
+    if device_path.exists():
+        vendor_file = device_path / "vendor"
+        device_file = device_path / "device"
+
+        if vendor_file.exists():
+            try:
+                vendor = vendor_file.read_text().strip()
+            except OSError:
+                pass
+        if device_file.exists():
+            try:
+                device_id = device_file.read_text().strip()
+            except OSError:
+                pass
+
+    return vendor, device_id
+
+
+def parse_connector_status(status_path: Path) -> str:
+    """Parse connector status from sysfs."""
+    if status_path.exists():
+        try:
+            return status_path.read_text().strip()
+        except OSError:
+            pass
+    return "unknown"
+
+
+def get_connector_modes_from_sysfs(connector_path: Path) -> list:
+    """Get modes from sysfs."""
+    modes = []
+    modes_file = connector_path / "modes"
+
+    if modes_file.exists():
+        try:
+            content = modes_file.read_text()
+            for i, line in enumerate(content.strip().split('\n')):
+                if line:
+                    mode = parse_mode_line(line)
+                    if mode:
+                        # First mode is usually preferred
+                        if i == 0:
+                            mode.is_preferred = True
+                        modes.append(mode)
+        except OSError:
+            pass
+
+    return modes
+
+
+def get_connector_edid_info(connector_path: Path) -> tuple:
+    """Extract physical dimensions from EDID if available."""
+    edid_file = connector_path / "edid"
+    mm_width = 0
+    mm_height = 0
+    has_edid = False
+
+    if edid_file.exists():
+        try:
+            edid_data = edid_file.read_bytes()
+            if len(edid_data) >= 68:
+                has_edid = True
+                # EDID bytes 21-22 contain physical size in cm
+                mm_width = edid_data[21] * 10
+                mm_height = edid_data[22] * 10
+        except OSError:
+            pass
+
+    return mm_width, mm_height, has_edid
+
+
+def enumerate_connectors_sysfs(card_name: str) -> list:
+    """Enumerate connectors using sysfs."""
+    connectors = []
+    drm_class = Path("/sys/class/drm")
+
+    # Look for card0-HDMI-A-1, card0-DP-1, etc.
+    for entry in sorted(drm_class.iterdir()):
+        if entry.name.startswith(f"{card_name}-"):
+            connector_name = entry.name[len(card_name) + 1:]  # Remove "cardX-" prefix
+
+            status = parse_connector_status(entry / "status")
+            modes = get_connector_modes_from_sysfs(entry)
+            mm_width, mm_height, has_edid = get_connector_edid_info(entry)
+
+            connector = DrmConnector(
+                name=connector_name,
+                status=status,
+                modes=modes,
+                mm_width=mm_width,
+                mm_height=mm_height,
+                edid_available=has_edid,
+            )
+            connectors.append(connector)
+
+    return connectors
+
+
+def try_modetest(device_path: str) -> list:
+    """Try to get connector info using modetest utility."""
+    connectors = []
+
+    try:
+        result = subprocess.run(
+            ['modetest', '-M', os.path.basename(device_path).replace('card', ''), '-c'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        if result.returncode == 0:
+            # Parse modetest output
+            current_connector = None
+            in_modes = False
+
+            for line in result.stdout.split('\n'):
+                # Connector line: "32 31 connected HDMI-A-1 ..."
+                conn_match = re.match(r'\d+\s+\d+\s+(connected|disconnected)\s+(\S+)', line)
+                if conn_match:
+                    if current_connector:
+                        connectors.append(current_connector)
+                    status, name = conn_match.groups()
+                    current_connector = DrmConnector(name=name, status=status)
+                    in_modes = False
+                elif current_connector and 'modes:' in line.lower():
+                    in_modes = True
+                elif current_connector and in_modes and line.strip():
+                    # Parse mode line
+                    mode_match = re.search(r'(\d+)x(\d+)\s+(\d+)', line)
+                    if mode_match:
+                        w, h, r = mode_match.groups()
+                        is_pref = 'preferred' in line.lower()
+                        is_curr = '*' in line
+                        current_connector.modes.append(DrmMode(
+                            name=f"{w}x{h}",
+                            hdisplay=int(w),
+                            vdisplay=int(h),
+                            vrefresh=int(r),
+                            is_preferred=is_pref,
+                            is_current=is_curr,
+                        ))
+
+            if current_connector:
+                connectors.append(current_connector)
+
+    except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError):
+        pass
+
+    return connectors
+
+
+def find_drm_devices() -> list:
+    """Find all DRM devices in the system."""
+    devices = []
+    dri_path = Path("/dev/dri")
+    drm_class = Path("/sys/class/drm")
+
+    if not dri_path.exists():
+        return devices
+
+    for entry in sorted(dri_path.iterdir()):
+        if entry.name.startswith("card") and entry.name[4:].isdigit():
+            card_sysfs = drm_class / entry.name
+
+            device = DrmDevice(
+                path=str(entry),
+                sysfs_path=str(card_sysfs) if card_sysfs.exists() else "",
+            )
+
+            if card_sysfs.exists():
+                device.driver_name = get_driver_name(card_sysfs)
+                device.vendor, device.device_id = get_device_info(card_sysfs)
+                device.connectors = enumerate_connectors_sysfs(entry.name)
+
+                # If sysfs didn't give us modes, try modetest
+                if device.connectors and not any(c.modes for c in device.connectors if c.is_connected):
+                    modetest_connectors = try_modetest(str(entry))
+                    if modetest_connectors:
+                        # Merge modetest results
+                        for mt_conn in modetest_connectors:
+                            for conn in device.connectors:
+                                if conn.name == mt_conn.name:
+                                    if not conn.modes:
+                                        conn.modes = mt_conn.modes
+                                    break
+
+            devices.append(device)
+
+    return devices
+
+
+def find_render_nodes() -> list:
+    """Find all DRM render nodes in the system."""
+    render_nodes = []
+    dri_path = Path("/dev/dri")
+    drm_class = Path("/sys/class/drm")
+
+    if not dri_path.exists():
+        return render_nodes
+
+    for entry in sorted(dri_path.iterdir()):
+        if entry.name.startswith("renderD") and entry.name[7:].isdigit():
+            # Find corresponding card device to get driver info
+            render_num = int(entry.name[7:])
+            # Render nodes are typically 128 + card number
+            card_num = render_num - 128
+            card_sysfs = drm_class / f"card{card_num}"
+
+            render_info = {
+                'path': str(entry),
+                'driver': '',
+                'vendor': '',
+                'device_id': '',
+                'card_path': f"/dev/dri/card{card_num}" if card_num >= 0 else '',
+            }
+
+            if card_sysfs.exists():
+                render_info['driver'] = get_driver_name(card_sysfs)
+                render_info['vendor'], render_info['device_id'] = get_device_info(card_sysfs)
+
+            render_nodes.append(render_info)
+
+    return render_nodes
+
+
+def detect_system() -> dict:
+    """Detect DRM/KMS system configuration."""
+    system_info = {
+        'devices': [],
+        'render_nodes': [],
+        'has_drm': False,
+    }
+
+    devices = find_drm_devices()
+    render_nodes = find_render_nodes()
+
+    if not devices and not render_nodes:
+        return system_info
+
+    system_info['has_drm'] = True
+
+    for device in devices:
+        device_info = {
+            'path': device.path,
+            'driver': device.driver_name,
+            'vendor': device.vendor,
+            'device_id': device.device_id,
+            'connectors': [],
+        }
+
+        for conn in device.connectors:
+            conn_info = {
+                'name': conn.name,
+                'status': conn.status,
+                'connected': conn.is_connected,
+                'physical_size': {
+                    'width_mm': conn.mm_width,
+                    'height_mm': conn.mm_height,
+                },
+                'edid_available': conn.edid_available,
+                'modes': [],
+            }
+
+            for mode in conn.modes:
+                mode_info = {
+                    'resolution': f"{mode.hdisplay}x{mode.vdisplay}",
+                    'refresh': mode.vrefresh,
+                    'preferred': mode.is_preferred,
+                    'current': mode.is_current,
+                }
+                conn_info['modes'].append(mode_info)
+
+            device_info['connectors'].append(conn_info)
+
+        system_info['devices'].append(device_info)
+
+    system_info['render_nodes'] = render_nodes
+
+    return system_info
+
+
+def get_connected_displays(system_info: dict) -> list:
+    """Get list of connected displays from system info."""
+    connected = []
+    for device in system_info.get('devices', []):
+        for conn in device.get('connectors', []):
+            if conn['connected']:
+                connected.append(conn)
+    return connected
+
+
+def format_display_info(conn: dict) -> str:
+    """Format display information for display."""
+    size_info = ""
+    if conn['physical_size']['width_mm'] > 0:
+        size_info = f" ({conn['physical_size']['width_mm']}x{conn['physical_size']['height_mm']}mm)"
+
+    mode_info = ""
+    for mode in conn.get('modes', []):
+        if mode['preferred']:
+            mode_info = f" - {mode['resolution']}@{mode['refresh']}Hz"
+            break
+
+    return f"{conn['name']}{size_info}{mode_info}"
+
+
+def select_display_interactive(system_info: dict) -> Optional[str]:
+    """Interactively select primary display."""
+    connected = get_connected_displays(system_info)
+
+    if not connected:
+        eprint("No connected displays found.")
+        return None
+
+    if len(connected) == 1:
+        eprint(f"Only one display connected: {connected[0]['name']}")
+        return connected[0]['name']
+
+    eprint("\nConnected displays:")
+    eprint("-" * 40)
+
+    for i, conn in enumerate(connected, 1):
+        eprint(f"  {i}) {format_display_info(conn)}")
+
+    eprint()
+
+    while True:
+        try:
+            choice = input("Select primary display [1]: ").strip()
+            if not choice:
+                choice = "1"
+
+            idx = int(choice) - 1
+            if 0 <= idx < len(connected):
+                selected = connected[idx]['name']
+                eprint(f"Selected: {selected}")
+                return selected
+            else:
+                eprint(f"Please enter a number between 1 and {len(connected)}")
+        except ValueError:
+            eprint("Please enter a valid number")
+        except (EOFError, KeyboardInterrupt):
+            eprint("\nCancelled.")
+            return None
+
+
+def configure_displays_interactive(system_info: dict) -> Optional[dict]:
+    """Interactively configure all displays including cloning."""
+    connected = get_connected_displays(system_info)
+
+    if not connected:
+        eprint("No connected displays found.")
+        return None
+
+    if len(connected) == 1:
+        eprint(f"Only one display connected: {connected[0]['name']}")
+        return {'primary': connected[0]['name'], 'clones': {}}
+
+    eprint("\nConnected displays:")
+    eprint("-" * 40)
+
+    for i, conn in enumerate(connected, 1):
+        eprint(f"  {i}) {format_display_info(conn)}")
+
+    eprint()
+
+    # Select primary display
+    primary = None
+    while True:
+        try:
+            choice = input("Select primary display [1]: ").strip()
+            if not choice:
+                choice = "1"
+
+            idx = int(choice) - 1
+            if 0 <= idx < len(connected):
+                primary = connected[idx]['name']
+                eprint(f"Primary: {primary}")
+                break
+            else:
+                eprint(f"Please enter a number between 1 and {len(connected)}")
+        except ValueError:
+            eprint("Please enter a valid number")
+        except (EOFError, KeyboardInterrupt):
+            eprint("\nCancelled.")
+            return None
+
+    # Configure other displays
+    clones = {}
+    configured = [primary]
+
+    for conn in connected:
+        if conn['name'] == primary:
+            continue
+
+        eprint(f"\nConfigure {format_display_info(conn)}:")
+        eprint("  1) Independent display (extend desktop)")
+        eprint(f"  2) Clone of {primary}")
+
+        # Show other configured displays as clone options
+        clone_options = [primary]
+        for i, name in enumerate(configured[1:], 3):
+            if name != conn['name']:
+                eprint(f"  {i}) Clone of {name}")
+                clone_options.append(name)
+
+        eprint("  0) Disable this display")
+
+        while True:
+            try:
+                choice = input(f"Select mode [1]: ").strip()
+                if not choice:
+                    choice = "1"
+
+                idx = int(choice)
+                if idx == 0:
+                    # Disable - will be handled by mode: off
+                    eprint(f"  -> {conn['name']} disabled")
+                    break
+                elif idx == 1:
+                    # Independent
+                    configured.append(conn['name'])
+                    eprint(f"  -> {conn['name']} as independent display")
+                    break
+                elif 2 <= idx < 2 + len(clone_options):
+                    # Clone
+                    clone_target = clone_options[idx - 2]
+                    clones[conn['name']] = clone_target
+                    eprint(f"  -> {conn['name']} clones {clone_target}")
+                    break
+                else:
+                    eprint(f"Please enter a number between 0 and {1 + len(clone_options)}")
+            except ValueError:
+                eprint("Please enter a valid number")
+            except (EOFError, KeyboardInterrupt):
+                eprint("\nCancelled.")
+                return None
+
+    return {'primary': primary, 'clones': clones}
+
+
+def parse_clone_args(clone_args: list) -> dict:
+    """Parse --clone arguments into a dictionary."""
+    clones = {}
+    for arg in clone_args:
+        if ':' not in arg:
+            eprint(f"Warning: Invalid clone format '{arg}', expected SOURCE:TARGET")
+            continue
+        source, target = arg.split(':', 1)
+        clones[source] = target
+    return clones
+
+
+def parse_touch_args(touch_args: list) -> dict:
+    """Parse --touch arguments into a dictionary."""
+    touch_devices = {}
+    for arg in touch_args:
+        if ':' not in arg:
+            eprint(f"Warning: Invalid touch format '{arg}', expected CONNECTOR:DEVICE")
+            continue
+        connector, device = arg.split(':', 1)
+        touch_devices[connector] = device
+    return touch_devices
+
+
+def generate_kms_config(system_info: dict, options: dict) -> dict:
+    """Generate kms.config based on detected system."""
+    config = {}
+
+    # Find the device to use
+    selected_device = None
+    primary_connector = options.get('primary')
+    clones = options.get('clones', {})
+    touch_devices = options.get('touch_devices', {})
+
+    if options.get('device'):
+        # User specified device
+        for device in system_info.get('devices', []):
+            if device['path'] == options['device']:
+                selected_device = device
+                break
+    else:
+        # Find device with connected outputs
+        for device in system_info.get('devices', []):
+            has_connected = any(c['connected'] for c in device.get('connectors', []))
+            if has_connected:
+                selected_device = device
+                break
+
+        if not selected_device and system_info.get('devices'):
+            selected_device = system_info['devices'][0]
+
+    if not selected_device:
+        return config
+
+    # Validate primary connector if specified
+    valid_names = [c['name'] for c in selected_device.get('connectors', []) if c['connected']]
+    if primary_connector:
+        if primary_connector not in valid_names:
+            eprint(f"Warning: '{primary_connector}' is not a valid connected connector.")
+            eprint(f"Available: {', '.join(valid_names)}")
+            primary_connector = None
+
+    # Validate clone settings
+    for source, target in list(clones.items()):
+        if source not in valid_names:
+            eprint(f"Warning: Clone source '{source}' is not a valid connected connector.")
+            del clones[source]
+        elif target not in valid_names:
+            eprint(f"Warning: Clone target '{target}' is not a valid connected connector.")
+            del clones[source]
+
+    config['device'] = selected_device['path']
+
+    # Set basic options
+    if options.get('hwcursor') is not None:
+        config['hwcursor'] = options['hwcursor']
+
+    if options.get('pbuffers') is not None:
+        config['pbuffers'] = options['pbuffers']
+
+    # Configure outputs - sort to put primary first if specified
+    connectors = selected_device.get('connectors', [])
+    if primary_connector:
+        # Reorder: primary first, then other connected, then disconnected
+        primary_list = [c for c in connectors if c['name'] == primary_connector]
+        other_connected = [c for c in connectors if c['connected'] and c['name'] != primary_connector]
+        disconnected = [c for c in connectors if not c['connected']]
+        connectors = primary_list + other_connected + disconnected
+
+    outputs = []
+    primary_set = False
+    virtual_index = 0
+
+    for conn in connectors:
+        output = {'name': conn['name']}
+
+        if conn['connected']:
+            # Find preferred mode
+            preferred_mode = None
+            for mode in conn.get('modes', []):
+                if mode['preferred']:
+                    preferred_mode = mode
+                    break
+
+            if options.get('use_preferred_mode', True):
+                output['mode'] = 'preferred'
+            elif preferred_mode:
+                if preferred_mode['refresh']:
+                    output['mode'] = f"{preferred_mode['resolution']}@{preferred_mode['refresh']}"
+                else:
+                    output['mode'] = preferred_mode['resolution']
+            else:
+                output['mode'] = 'preferred'
+
+            # Set primary - either the specified one or first connected
+            is_primary = (primary_connector and conn['name'] == primary_connector) or \
+                         (not primary_connector and not primary_set)
+            if is_primary:
+                output['primary'] = True
+                primary_set = True
+
+            # DRM atomic options (size, format)
+            if options.get('size'):
+                output['size'] = options['size']
+            if options.get('format'):
+                output['format'] = options['format']
+
+            # Touch device mapping
+            if conn['name'] in touch_devices:
+                output['touchDevice'] = touch_devices[conn['name']]
+
+            # Handle cloning
+            if conn['name'] in clones:
+                output['clones'] = clones[conn['name']]
+            else:
+                # Physical dimensions (only for non-cloned displays)
+                if conn['physical_size']['width_mm'] > 0:
+                    output['physicalWidth'] = conn['physical_size']['width_mm']
+                    output['physicalHeight'] = conn['physical_size']['height_mm']
+
+                # Virtual index for multi-display (only for non-cloned displays)
+                if options.get('virtual_desktop', True):
+                    output['virtualIndex'] = virtual_index
+                    virtual_index += 1
+        else:
+            # Disconnected outputs
+            if options.get('disable_disconnected', True):
+                output['mode'] = 'off'
+            else:
+                output['mode'] = 'skip'
+
+        outputs.append(output)
+
+    if outputs:
+        config['outputs'] = outputs
+
+    # Additional options
+    if options.get('separate_screens'):
+        config['separateScreens'] = True
+
+    if options.get('headless'):
+        config['headless'] = options['headless']
+
+    return config
+
+
+def print_system_info(system_info: dict, verbose: bool = False):
+    """Print detected system information."""
+    if not system_info['has_drm']:
+        eprint("No DRM devices found.")
+        return
+
+    eprint("DRM/KMS System Information")
+    eprint("=" * 50)
+
+    for device in system_info['devices']:
+        eprint(f"\nDevice: {device['path']}")
+        eprint(f"  Driver: {device['driver'] or 'unknown'}")
+
+        if verbose:
+            if device.get('vendor'):
+                eprint(f"  Vendor: {device['vendor']}")
+            if device.get('device_id'):
+                eprint(f"  Device ID: {device['device_id']}")
+
+        eprint(f"  Connectors:")
+        if not device['connectors']:
+            eprint("    (none detected)")
+            continue
+
+        for conn in device['connectors']:
+            status_icon = "\u2713" if conn['connected'] else "\u2717"
+            eprint(f"    [{status_icon}] {conn['name']} ({conn['status']})")
+
+            if conn['connected']:
+                if conn['physical_size']['width_mm'] > 0:
+                    eprint(f"        Physical: {conn['physical_size']['width_mm']}x{conn['physical_size']['height_mm']} mm")
+
+                if conn['modes']:
+                    eprint(f"        Modes: {len(conn['modes'])} available")
+                    if verbose:
+                        for mode in conn['modes'][:5]:
+                            markers = []
+                            if mode['preferred']:
+                                markers.append("preferred")
+                            if mode['current']:
+                                markers.append("current")
+                            marker_str = f" [{', '.join(markers)}]" if markers else ""
+                            eprint(f"          - {mode['resolution']}@{mode['refresh']}Hz{marker_str}")
+                        if len(conn['modes']) > 5:
+                            eprint(f"          ... and {len(conn['modes']) - 5} more")
+                    else:
+                        # Show preferred mode
+                        for mode in conn['modes']:
+                            if mode['preferred']:
+                                eprint(f"        Preferred: {mode['resolution']}@{mode['refresh']}Hz")
+                                break
+                else:
+                    eprint("        Modes: (none detected - try running as root or installing modetest)")
+
+    # Show render nodes
+    render_nodes = system_info.get('render_nodes', [])
+    if render_nodes:
+        eprint(f"\nRender Nodes (for headless mode):")
+        for node in render_nodes:
+            eprint(f"  {node['path']}")
+            if verbose:
+                eprint(f"    Driver: {node['driver'] or 'unknown'}")
+                if node.get('vendor'):
+                    eprint(f"    Vendor: {node['vendor']}")
+                if node.get('card_path'):
+                    eprint(f"    Card: {node['card_path']}")
+
+
+def generate_headless_config(system_info: dict, options: dict) -> dict:
+    """Generate kms.config for headless mode with render node."""
+    config = {}
+
+    render_node = options.get('render_node')
+    headless_size = options.get('headless')
+
+    # Use just the device name (e.g., "renderD128") for headless mode
+    device_name = os.path.basename(render_node) if render_node else None
+    config['device'] = device_name
+    config['headless'] = headless_size
+
+    # Set basic options
+    if options.get('hwcursor') is not None:
+        config['hwcursor'] = options['hwcursor']
+
+    if options.get('pbuffers') is not None:
+        config['pbuffers'] = options['pbuffers']
+
+    return config
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Detect DRM/KMS system configuration and generate kms.config for Qt6 EGLFS',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s                      Show system info (stderr) and config (stdout)
+  %(prog)s -o kms.config        Write config to file
+  %(prog)s -v                   Verbose system information
+  %(prog)s --primary HDMI-1     Set HDMI-1 as primary display
+  %(prog)s -i                   Interactively configure displays
+  %(prog)s --clone DP-1:HDMI-1  Clone DP-1 to mirror HDMI-1
+  %(prog)s --headless 1920x1080  Headless mode (auto-detects render node)
+  %(prog)s --size 1280x720 --format argb8888
+                                DRM atomic: smaller framebuffer with pixel format
+  %(prog)s --touch HDMI-1:/dev/input/event5
+                                Map touchscreen to display
+
+Environment variables for Qt6 EGLFS:
+  QT_QPA_EGLFS_KMS_CONFIG       Path to the generated config file
+  QT_QPA_EGLFS_KMS_ATOMIC       Set to 1 for atomic DRM API
+  QT_QPA_EGLFS_ALWAYS_SET_MODE  Force video mode setting on startup
+"""
+    )
+
+    parser.add_argument('-o', '--output', metavar='FILE',
+                        help='Output kms.config to file instead of stdout')
+    parser.add_argument('-v', '--verbose', action='store_true',
+                        help='Show verbose output')
+    parser.add_argument('--device', metavar='PATH',
+                        help='Use specific DRM device (e.g., /dev/dri/card0)')
+
+    # Config generation options
+    config_group = parser.add_argument_group('Configuration options')
+    config_group.add_argument('--hwcursor', action='store_true', default=None,
+                              help='Enable hardware cursor')
+    config_group.add_argument('--no-hwcursor', action='store_false', dest='hwcursor',
+                              help='Disable hardware cursor')
+    config_group.add_argument('--pbuffers', action='store_true', default=None,
+                              help='Enable pbuffer surfaces')
+    config_group.add_argument('--no-pbuffers', action='store_false', dest='pbuffers',
+                              help='Disable pbuffer surfaces')
+    config_group.add_argument('--separate-screens', action='store_true',
+                              help='Use separate screens instead of virtual desktop')
+    config_group.add_argument('--headless', metavar='WxH',
+                              help='Enable headless mode with specified virtual size (uses render node)')
+    config_group.add_argument('--keep-disconnected', action='store_true',
+                              help='Do not disable disconnected outputs')
+
+    # DRM atomic options
+    atomic_group = parser.add_argument_group('DRM atomic options (requires QT_QPA_EGLFS_KMS_ATOMIC=1)')
+    atomic_group.add_argument('--size', metavar='WxH',
+                              help='Framebuffer size (can be smaller than mode resolution)')
+    atomic_group.add_argument('--format', metavar='FORMAT', dest='pixel_format',
+                              help='Pixel format (e.g., argb8888, xrgb8888)')
+
+    # Display selection options
+    display_group = parser.add_argument_group('Display selection')
+    display_group.add_argument('-p', '--primary', metavar='NAME',
+                               help='Set primary display by connector name (e.g., HDMI-1, eDP-1)')
+    display_group.add_argument('-i', '--interactive', action='store_true',
+                               help='Interactively configure displays (primary and cloning)')
+    display_group.add_argument('-c', '--clone', metavar='SRC:DST', action='append', default=[],
+                               help='Clone SRC display to mirror DST (can be used multiple times)')
+    display_group.add_argument('-t', '--touch', metavar='CONNECTOR:DEVICE', action='append', default=[],
+                               help='Map touch device to display (e.g., HDMI-1:/dev/input/event5)')
+
+    args = parser.parse_args()
+
+    # Detect system
+    system_info = detect_system()
+
+    # Show system info to stderr (unless --quiet in future)
+    if not args.headless:
+        print_system_info(system_info, args.verbose)
+        eprint()
+
+    # Generate config
+    if args.headless:
+        # Headless mode: automatically use render node
+        render_node = args.device  # User can override with --device
+        if not render_node:
+            # Auto-detect render node
+            render_nodes = system_info.get('render_nodes', [])
+            if render_nodes:
+                render_node = render_nodes[0]['path']
+            else:
+                eprint("Error: No render nodes found for headless mode")
+                return 1
+
+        options = {
+            'render_node': render_node,
+            'headless': args.headless,
+            'hwcursor': args.hwcursor,
+            'pbuffers': args.pbuffers,
+        }
+
+        config = generate_headless_config(system_info, options)
+    else:
+        primary = args.primary
+        clones = parse_clone_args(args.clone)
+        touch_devices = parse_touch_args(args.touch)
+
+        # Interactive selection
+        if args.interactive:
+            if args.primary or args.clone:
+                eprint("Warning: --interactive overrides --primary and --clone")
+            result = configure_displays_interactive(system_info)
+            if result is None:
+                # User cancelled
+                return 1
+            primary = result['primary']
+            clones = result['clones']
+
+        options = {
+            'device': args.device,
+            'primary': primary,
+            'clones': clones,
+            'touch_devices': touch_devices,
+            'hwcursor': args.hwcursor,
+            'pbuffers': args.pbuffers,
+            'separate_screens': args.separate_screens,
+            'headless': args.headless,
+            'disable_disconnected': not args.keep_disconnected,
+            'size': args.size,
+            'format': args.pixel_format,
+        }
+
+        config = generate_kms_config(system_info, options)
+
+    if not config:
+        eprint("Error: Could not generate configuration")
+        return 1
+
+    config_json = json.dumps(config, indent=2)
+
+    # Output config
+    if args.output:
+        with open(args.output, 'w') as f:
+            f.write(config_json)
+            f.write('\n')
+        eprint(f"Configuration written to: {args.output}")
+        eprint(f"\nTo use: export QT_QPA_EGLFS_KMS_CONFIG={os.path.abspath(args.output)}")
+    else:
+        eprint("```json:/etc/kms.config")
+        sys.stderr.flush()
+        print(config_json)
+        sys.stdout.flush()
+        eprint("```")
+
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
